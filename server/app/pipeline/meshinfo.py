@@ -17,18 +17,35 @@ from typing import Any
 
 def read_glb(path: Path) -> tuple[dict, bytes]:
     data = path.read_bytes()
-    if data[:4] != b"glTF":
+    if len(data) < 12:
+        raise ValueError("GLB header truncated")
+    magic, version, total = struct.unpack("<4sII", data[:12])
+    if magic != b"glTF":
         raise ValueError("not a GLB container")
-    _, _, total = struct.unpack("<4sII", data[:12])
+    if version != 2:
+        raise ValueError(f"unsupported GLB version {version}")
+    if total < 12 or total > len(data):
+        raise ValueError(f"GLB length out of bounds (declared {total}, actual {len(data)})")
     off, gltf, bin_chunk = 12, None, b""
     while off < total:
+        if off + 8 > total:
+            raise ValueError("GLB chunk header truncated")
         clen, ctype = struct.unpack("<I4s", data[off:off + 8])
-        body = data[off + 8:off + 8 + clen]
+        end = off + 8 + clen
+        if end > total:
+            raise ValueError("GLB chunk body truncated")
+        body = data[off + 8:end]
         if ctype == b"JSON":
-            gltf = json.loads(body)
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"GLB JSON chunk invalid: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("GLB JSON chunk root must be an object")
+            gltf = parsed
         elif ctype == b"BIN\x00":
             bin_chunk = body
-        off += 8 + clen
+        off = end
     if gltf is None:
         raise ValueError("GLB has no JSON chunk")
     return gltf, bin_chunk
@@ -104,36 +121,47 @@ def compute_bounds(gltf: dict) -> dict | None:
     nodes = gltf.get("nodes", [])
     scene_idx = gltf.get("scene", 0)
     scenes = gltf.get("scenes", [{"nodes": list(range(len(nodes)))}])
-    roots = scenes[scene_idx].get("nodes", []) if scenes else list(range(len(nodes)))
+    if scenes and 0 <= scene_idx < len(scenes):
+        roots = scenes[scene_idx].get("nodes", [])
+    else:
+        roots = list(range(len(nodes)))
 
     lo = [math.inf, math.inf, math.inf]
     hi = [-math.inf, -math.inf, -math.inf]
 
-    def visit(ni: int, parent_m: list[float]) -> None:
-        node = nodes[ni]
-        m = _mul(parent_m, _trs_matrix(node))
-        if node.get("mesh") is not None:
-            for prim in meshes[node["mesh"]].get("primitives", []):
-                ai = prim.get("attributes", {}).get("POSITION")
-                if ai is None:
-                    continue
-                acc = accessors[ai]
-                amin, amax = acc.get("min"), acc.get("max")
-                if not amin or not amax:
-                    continue
-                # transform all 8 corners of the local AABB
-                for cx in (amin[0], amax[0]):
-                    for cy in (amin[1], amax[1]):
-                        for cz in (amin[2], amax[2]):
-                            wx, wy, wz = _xform(m, (cx, cy, cz))
-                            lo[0] = min(lo[0], wx); hi[0] = max(hi[0], wx)
-                            lo[1] = min(lo[1], wy); hi[1] = max(hi[1], wy)
-                            lo[2] = min(lo[2], wz); hi[2] = max(hi[2], wz)
-        for c in node.get("children", []):
-            visit(c, m)
+    def visit(ni: int, parent_m: list[float], visiting: set[int]) -> None:
+        if not isinstance(ni, int) or ni < 0 or ni >= len(nodes) or ni in visiting:
+            return
+        visiting.add(ni)
+        try:
+            node = nodes[ni]
+            m = _mul(parent_m, _trs_matrix(node))
+            mesh_idx = node.get("mesh")
+            if isinstance(mesh_idx, int) and 0 <= mesh_idx < len(meshes):
+                for prim in meshes[mesh_idx].get("primitives", []):
+                    ai = prim.get("attributes", {}).get("POSITION")
+                    if not isinstance(ai, int) or ai < 0 or ai >= len(accessors):
+                        continue
+                    acc = accessors[ai]
+                    amin, amax = acc.get("min"), acc.get("max")
+                    if (not isinstance(amin, (list, tuple)) or not isinstance(amax, (list, tuple))
+                            or len(amin) < 3 or len(amax) < 3):
+                        continue
+                    # transform all 8 corners of the local AABB
+                    for cx in (amin[0], amax[0]):
+                        for cy in (amin[1], amax[1]):
+                            for cz in (amin[2], amax[2]):
+                                wx, wy, wz = _xform(m, (cx, cy, cz))
+                                lo[0] = min(lo[0], wx); hi[0] = max(hi[0], wx)
+                                lo[1] = min(lo[1], wy); hi[1] = max(hi[1], wy)
+                                lo[2] = min(lo[2], wz); hi[2] = max(hi[2], wz)
+            for c in node.get("children", []):
+                visit(c, m, visiting)
+        finally:
+            visiting.remove(ni)
 
     for r in roots:
-        visit(r, _identity())
+        visit(r, _identity(), set())
 
     if not all(math.isfinite(v) for v in lo + hi):
         return None
@@ -370,6 +398,8 @@ def glb_drop(src: Path, dst: Path, parts: list[str]) -> dict:
 def wrap_scale(src: Path, dst: Path, factor: float) -> dict:
     """Bake a uniform scale by wrapping the scene under one scale node.
     Skin-safe (bones scale with the mesh). Returns the new bounds."""
+    if not isinstance(factor, (int, float)) or isinstance(factor, bool) or not math.isfinite(factor) or factor <= 0:
+        raise ValueError(f"scale factor must be a finite positive number (got {factor!r})")
     gltf, bin_chunk = read_glb(src)
     nodes = gltf.setdefault("nodes", [])
     scene_idx = gltf.get("scene", 0)

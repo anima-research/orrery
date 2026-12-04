@@ -60,6 +60,8 @@ class Engine:
         result never contains a path separator, so joining it onto a base
         directory cannot escape that directory."""
         raw = (filename or "").replace("\\", "/")
+        if "\x00" in raw:
+            return default
         name = PurePosixPath(raw).name.strip()
         if not name or name in (".", "..") or "/" in name or name.startswith("."):
             return default
@@ -248,6 +250,35 @@ class Engine:
         finally:
             self._chain_tasks.pop(chain_id, None)
 
+    @staticmethod
+    def resolve_group_selection(nodes: Sequence[Any], policy: str) -> tuple[str, str | None]:
+        """Pure branch-tree candidate selection state transition.
+
+        Returns `(action, value)`:
+        - `("select", node_id)` — winner chosen for the next chain step
+        - `("wait_selection", None)` — all candidates settled under `starred` policy, waiting for a star
+        - `("wait_running", None)` — at least one candidate is still pending/running
+        - `("fail", "all candidates failed")` — no candidate succeeded and none remain active
+        """
+        done = [n for n in nodes if n.status == NodeStatus.completed]
+        active = [n for n in nodes if n.status in (NodeStatus.pending, NodeStatus.running)]
+        if policy == "starred":
+            starred = [n for n in done if n.starred]
+            if starred:
+                return ("select", starred[0].id)
+            if not active:
+                if not done:
+                    return ("fail", "all candidates failed")
+                return ("wait_selection", None)
+            return ("wait_running", None)
+        # Default "first" policy
+        if done:
+            done.sort(key=lambda n: n.updated_at)
+            return ("select", done[0].id)
+        if not active:
+            return ("fail", "all candidates failed")
+        return ("wait_running", None)
+
     async def _await_selection(self, chain_id: str, group_id: str, policy: str) -> str | None:
         """Wait until the group resolves; return selected node id, or None if chain ends."""
         while True:
@@ -256,28 +287,15 @@ class Engine:
             if chain.status == ChainStatus.cancelled:
                 return None
             nodes = await self._group_nodes(group_id)
-            done = [n for n in nodes if n.status == NodeStatus.completed]
-            active = [n for n in nodes if n.status in (NodeStatus.pending, NodeStatus.running)]
-            if policy == "starred":
-                starred = [n for n in done if n.starred]
-                if starred:
-                    return starred[0].id
-                if not active:
-                    if not done:
-                        await self._update_chain(chain_id, status=ChainStatus.failed,
-                                                 error="all candidates failed")
-                        return None
-                    # everything finished, waiting for a human/agent to star one
-                    if chain.status != ChainStatus.waiting_selection:
-                        await self._update_chain(chain_id, status=ChainStatus.waiting_selection)
-            else:  # "first"
-                if done:
-                    done.sort(key=lambda n: n.updated_at)
-                    return done[0].id
-                if not active:
-                    await self._update_chain(chain_id, status=ChainStatus.failed,
-                                             error="all candidates failed")
-                    return None
+            action, value = self.resolve_group_selection(nodes, policy)
+            if action == "select":
+                return value
+            if action == "fail":
+                await self._update_chain(chain_id, status=ChainStatus.failed,
+                                         error=value or "all candidates failed")
+                return None
+            if action == "wait_selection" and chain.status != ChainStatus.waiting_selection:
+                await self._update_chain(chain_id, status=ChainStatus.waiting_selection)
             await asyncio.sleep(1.0)
 
     async def _update_chain(self, chain_id: str, **fields: Any) -> None:

@@ -476,7 +476,25 @@ def clean_mesh_options(opts: dict[str, Any]) -> dict[str, Any]:
                 continue
         elif key in V30_PLUS_PARAMS and _H_ORDER.get(model, 99) < _H_ORDER["v3.0-20250812"]:
             continue  # strip v3.0+-only params for v2.5
+        if spec["type"] == "enum" and val not in spec["enum"]:
+            raise ValueError(f"mesh_gen.{key}: {val!r} not valid; choose from {spec['enum']}")
         out[key] = val
+    if "face_limit" in out:
+        fl = out["face_limit"]
+        if isinstance(fl, bool) or not isinstance(fl, int):
+            raise ValueError(f"mesh_gen.face_limit must be an integer (got {fl!r})")
+        if model == "P1-20260311":
+            lo, hi = 50, 20_000
+        elif model == "P2-20260801":
+            lo, hi = 48, (25_000 if out.get("quad") else 50_000)
+        else:
+            lo, hi = 48, 2_000_000
+        if not lo <= fl <= hi:
+            raise ValueError(
+                f"mesh_gen.face_limit for {model}"
+                f"{' with quad on' if model == 'P2-20260801' and out.get('quad') else ''} "
+                f"must be {lo}-{hi} (got {fl})"
+            )
     if out.get("generate_parts"):
         for bad in ("texture", "pbr", "quad"):
             out.pop(bad, None)
@@ -515,6 +533,8 @@ def clean_generic_options(op_type: str, opts: dict[str, Any]) -> dict[str, Any]:
     """Build provider payload fragment for non-mesh_gen tripo ops from the spec.
     Fields the spec marks hidden for the chosen `model` (per_model) are never
     sent — the same table drives the UI form, so the two cannot drift."""
+    if op_type not in OP_SPECS:
+        raise ValueError(f"unknown op_type {op_type!r}")
     spec = OP_SPECS[op_type]
     fields = spec["fields"]
     model = opts.get("model", (fields.get("model") or {}).get("default"))
